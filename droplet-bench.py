@@ -8,7 +8,10 @@ and whether the main process or the scheduler becomes the bottleneck.
 
 Workload: PHPStan's self-analysis (build/phpstan.neon, ~3,250 files). Every cell is a
 "cold" run like perf/compare.sh measures: result cache cleared, container cache warm,
-through the restart, the user's real path. Workers are pinned with an explicit
+through the restart, the user's real path. All full runs share one tmpDir, so each is
+scheduled by the per-file analysis times the run before it recorded (which
+clear-result-cache keeps), like a user who ran PHPStan before; the notimes phase covers
+a first run. Workers are pinned with an explicit
 maximumNumberOfProcesses, which bypasses the auto cap (and pool size is still bounded by
 nproc and by floor(files / jobSize / minimumNumberOfJobsPerProcess)).
 
@@ -22,7 +25,7 @@ Phases, in priority order (later ones can be cut if time runs out):
   smt      W = physical cores on one thread per core vs both threads of half the cores
   jobsize  jobSize 10 vs the default 20 at high widths (the guided scheduler's round trips)
   numa     one node vs spread over nodes (only when the box has more than one node)
-  extra    the sweep on --extra-config (optional, a second corpus)
+  notimes  the scheduler without recorded analysis times (a first run, or CI without the cache)
   summary  summary.md with the tables and a suggested knee; then a tarball
 
 Every cell is appended to results.csv as soon as it finishes. Re-running with the same
@@ -64,10 +67,10 @@ SAMPLE_INTERVAL = 0.1
 CLK_TCK = os.sysconf('SC_CLK_TCK')
 # a php child of the main process that used less CPU than this is not a worker
 WORKER_MIN_CPU_TICKS = max(1, CLK_TCK // 20)
-ALL_PHASES = ['env', 'build', 'smoke', 'warmup', 'sweep', 'spawn', 'smt', 'jobsize', 'numa', 'extra', 'summary']
+ALL_PHASES = ['env', 'build', 'smoke', 'warmup', 'sweep', 'spawn', 'smt', 'jobsize', 'numa', 'notimes', 'summary']
 
 FIELDS = [
-    'key', 'phase', 'label', 'mode', 'turbo', 'job_size', 'width', 'rep', 'cpus', 'config',
+    'key', 'phase', 'label', 'mode', 'turbo', 'job_size', 'width', 'rep', 'cpus', 'config', 'times',
     'status', 'exit', 'wall_s', 'user_s', 'sys_s', 'cpu_s',
     'workers_seen', 'workers_reported', 'mechanism',
     'tree_pss_mb', 'main_peak_mb', 'worker_peak_mb', 'memavail_drop_mb',
@@ -224,12 +227,11 @@ def plan(args, topo):
             numa.append(Cell('numa', 'spread-nodes', k, r, cpus=spread))
     phases['numa'] = numa
 
-    extra = []
-    if args.extra_config:
-        extra_widths = sorted({w for w in (1, 8, 16, 20, 32, physical, nproc) if w <= nproc})
-        extra = interleaved(extra_widths, max(1, args.reps - 1), 1,
-                            lambda w, r: Cell('extra', 'extra-fork-turbo', w, r, config=os.path.abspath(args.extra_config)))
-    phases['extra'] = extra
+    notimes_widths = sorted({w for w in (16, 32, nproc) if 2 <= w <= nproc})
+    if args.widths:
+        notimes_widths = [w for w in widths if w >= 2]
+    phases['notimes'] = interleaved(notimes_widths, max(1, args.reps - 1), 0,
+                                    lambda w, r: Cell('notimes', 'fork-turbo-no-times', w, r))
     return phases
 
 
@@ -495,8 +497,15 @@ class Runner:
             env.pop('PHP_INI_SCAN_DIR', None)
         return env
 
+    def tmp_dir_for(self, cell):
+        # One tmpDir for every full run, so each one schedules by the analysis times the
+        # previous run recorded (AnalysisTimesStorage, which clear-result-cache keeps) -
+        # the steady state of a user who ran PHPStan before. The smoke subset gets its
+        # own, so its times don't replace the full corpus's.
+        return os.path.join(self.out, 'phpstan-tmp', 'smoke' if cell.phase == 'smoke' else 'full')
+
     def config_for(self, cell):
-        tmp = os.path.join(self.out, 'phpstan-tmp', f'{cell.mode}-t{int(cell.turbo)}')
+        tmp = self.tmp_dir_for(cell)
         os.makedirs(tmp, exist_ok=True)
         base = os.path.splitext(os.path.basename(cell.config))[0]
         path = os.path.join(self.out, 'configs', f'{base}-{cell.mode}-t{int(cell.turbo)}-w{cell.width}-j{cell.job_size}.neon')
@@ -526,6 +535,12 @@ class Runner:
                               capture_output=True, text=True)
         if prep.returncode != 0:
             log(f'  prepare failed: {prep.stderr.strip()[:500]}')
+        times_files = glob.glob(os.path.join(self.tmp_dir_for(cell), '*-analysisTimes.dat'))
+        if cell.phase == 'notimes':
+            # a first run, or CI without the cache: the scheduler falls back to file sizes
+            for path in times_files:
+                os.unlink(path)
+            times_files = []
 
         name = cell.key.replace('|', '_')
         stdout_path = os.path.join(self.out, 'logs', f'{name}.out')
@@ -570,6 +585,7 @@ class Runner:
             'turbo': int(cell.turbo), 'job_size': cell.job_size, 'width': cell.width, 'rep': cell.rep,
             'cpus': len(cell.cpus) if cell.cpus else self.topo['nproc'],
             'config': os.path.basename(cell.config),
+            'times': int(bool(times_files)),
             'exit': proc.returncode,
             'wall_s': round(wall, 3),
             'user_s': round(ru1.ru_utime - ru0.ru_utime, 2),
@@ -853,15 +869,15 @@ def phase_summary(out, topo):
         'sweep': 'Sweep: fork + turbo (the AUTO_PROCESSES_LIMIT curve)',
         'spawn': 'Spawn without turbo (phar without turbo, Windows, no pcntl)',
         'jobsize': 'jobSize 10 (compare against the sweep rows at the same W, jobSize 20)',
-        'extra': 'Extra corpus: fork + turbo',
+        'notimes': 'No recorded analysis times (compare against the sweep rows at the same W, which had them)',
     }
-    for phase in ('sweep', 'spawn', 'jobsize', 'extra'):
+    for phase in ('sweep', 'spawn', 'jobsize', 'notimes'):
         prow = [r for r in rows if r['phase'] == phase]
         if not prow:
             continue
         table, meds = width_table(prow, titles[phase])
         lines += table
-        if phase in ('sweep', 'extra'):
+        if phase == 'sweep':
             lines += knee_lines(meds)
 
     for phase, title in (('smt', 'SMT yield at W = physical cores'), ('numa', 'NUMA placement')):
@@ -920,7 +936,6 @@ def main():
     ap.add_argument('--single-below', type=int, default=4, help='widths up to this run once (default 4)')
     ap.add_argument('--turbo-build', choices=['pgo', 'plain', 'skip'], default='pgo')
     ap.add_argument('--allow-inactive-turbo', action='store_true')
-    ap.add_argument('--extra-config', help='a second corpus: phpstan config (absolute includes/paths) for the extra phase')
     ap.add_argument('--wall1-guess', type=float, default=250.0, help='serial wall guess in s for the ETA until W=1 ran')
     ap.add_argument('--plan', action='store_true', help='print the cells and an estimate, run nothing')
     args = ap.parse_args()
@@ -963,7 +978,7 @@ def main():
             f.write(r.stdout + r.stderr)
     runner.wall1 = load_wall1(runner)
 
-    for phase in ('smoke', 'warmup', 'sweep', 'spawn', 'smt', 'jobsize', 'numa', 'extra'):
+    for phase in ('smoke', 'warmup', 'sweep', 'spawn', 'smt', 'jobsize', 'numa', 'notimes'):
         if phase not in phases or not cells[phase]:
             continue
         log(f'=== phase {phase}: {len(cells[phase])} cells')
